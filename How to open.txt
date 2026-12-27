@@ -9,14 +9,21 @@ INSTALL
    This lets an app see and control your input, so only do it if you trust
    whoever sent you this.
 
-A hand icon appears in the menu bar. From there you can pause, quit,
-or choose "Start at login".
+A hand icon appears in the menu bar. From there you can open Settings,
+pause, quit, or choose "Start at login".
 
-GESTURES  (double tap = tap, then touch the same spot again)
+DEFAULT GESTURES  (double tap = tap, then touch the same spot again)
   Right edge, double tap and slide ...... volume
   Left edge, double tap and slide ....... brightness (built-in screen only)
   Top left / right corner, double tap ... previous / next desktop
   Top centre, double tap ................ Mission Control
+
+MAKE YOUR OWN (menu bar icon > Settings)
+  Eight spots: both edges, four corners, top middle and bottom middle.
+  Trigger them by double tap, triple tap, or touch and hold.
+  Actions: desktops, Mission Control, app windows, play/pause, next/previous
+  track, mute, screenshot, lock screen, open an app, or any keyboard shortcut.
+  Edges slide for volume or brightness.
 
 Ordinary clicks and taps in those areas are blocked while BlorpPad runs.
 Desktop switching needs the Control + arrow shortcuts to be on

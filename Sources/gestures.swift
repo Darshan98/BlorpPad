@@ -2,57 +2,70 @@ import Foundation
 
 // Pure gesture recogniser. x and y run 0...1 from the bottom left of the trackpad.
 struct Touch { var id: Int32; var x: Double; var y: Double }
-enum Side { case left, right }
+
+enum Zone: String, CaseIterable, Codable {
+    case leftEdge, rightEdge, topLeft, topCentre, topRight, bottomLeft, bottomCentre, bottomRight
+    var isEdge: Bool { self == .leftEdge || self == .rightEdge }
+}
+enum Trigger: String, CaseIterable, Codable { case doubleTap, tripleTap, hold }
+
 enum Event: Equatable {
-    case slideBegan(Side), slide(Side, Double /* change since activation */), slideEnded
-    case cornerDoubleTap(Side), topDoubleTap
+    case slideBegan(Zone), slide(Zone, Double /* change since activation */), slideEnded
+    case fired(Zone)
 }
 
-// Gestures need a double tap: tap, then touch the same zone again (and slide, for the edges).
+// Edges need a tap, then a touch that slides. The other zones use their own trigger.
 struct Recogniser {
-    static let edge = 0.10, edgeTop = 0.74, cornerWidth = 0.18, cornerBottom = 0.80
-    static let tapLength = 0.25, gap = 0.35, stillness = 0.03
-    // corner and top zones are tap only; the others slide
-    struct Zone: Equatable { var side: Side; var corner: Bool; var top = false }
+    static let edge = 0.10, edgeTop = 0.74, cornerWidth = 0.18, cornerBottom = 0.80, cornerTop = 0.20
+    static let tapLength = 0.25, gap = 0.35, stillness = 0.03, holdTime = 0.6
+
+    // zones that have an action, and how each one is triggered. Anything else is ordinary trackpad.
+    var enabled: [Zone: Trigger]
+
     private enum State {
         case idle, ignore
-        case first(Zone, Touch, Double)          // first touch in a zone, may become a tap
-        case second(Zone, Touch, Double)         // second touch, waiting to move or lift
-        case sliding(Side, Int32, Double)
+        case tapping(Zone, Touch, Double, Int)   // a touch that may be a tap or a hold, and its number in the run
+        case armed(Zone, Touch, Double)          // edge: second touch, waiting to move or lift
+        case sliding(Zone, Int32, Double)
     }
     private var state = State.idle
-    private var tapped: (zone: Zone, at: Double)?
+    private var tapped: (zone: Zone, at: Double, count: Int)?
+
+    init(_ enabled: [Zone: Trigger]) { self.enabled = enabled }
 
     var active: Bool {
         switch state {
-        case .second(let z, _, _): return !z.corner
-        case .sliding: return true
+        case .armed, .sliding: return true
         default: return false
         }
     }
     // no normal clicks in the zones: covers presses, and the clicks tap-to-click sends after a lift
     private(set) var swallowClicksUntil = 0.0
 
-    static func zone(_ t: Touch) -> Zone? {
-        if abs(t.x - 0.5) < 0.12 && t.y > 0.86 { return Zone(side: .left, corner: true, top: true) }
-        let side: Side = t.x < 0.5 ? .left : .right
-        let fromSide = min(t.x, 1 - t.x)
-        if fromSide < cornerWidth && t.y > cornerBottom { return Zone(side: side, corner: true) }
-        if fromSide < edge && t.y < edgeTop { return Zone(side: side, corner: false) }
-        return nil
+    func zone(_ t: Touch) -> Zone? {
+        let left = t.x < 0.5, fromSide = min(t.x, 1 - t.x), middle = abs(t.x - 0.5) < 0.12
+        var found: [Zone] = []
+        if middle && t.y > 0.86 { found.append(.topCentre) }
+        if middle && t.y < 0.14 { found.append(.bottomCentre) }
+        if fromSide < Self.cornerWidth && t.y > Self.cornerBottom { found.append(left ? .topLeft : .topRight) }
+        if fromSide < Self.cornerWidth && t.y < Self.cornerTop { found.append(left ? .bottomLeft : .bottomRight) }
+        if fromSide < Self.edge && t.y < Self.edgeTop { found.append(left ? .leftEdge : .rightEdge) }
+        // a switched-off corner hands its space back to the edge
+        return found.first { enabled[$0] != nil }
     }
 
     mutating func update(_ touches: [Touch], at time: Double) -> [Event] {
         if touches.isEmpty {
             defer { state = .idle }
             switch state {
-            case .first(let z, _, let began) where time - began < Self.tapLength:
-                tapped = (z, time)
+            case .tapping(let z, _, let began, let n) where time - began < Self.tapLength:
                 swallowClicksUntil = time + Self.gap
-            case .second(let z, _, let began) where time - began < Self.tapLength:
-                swallowClicksUntil = time + Self.gap
-                return z.top ? [.topDoubleTap] : z.corner ? [.cornerDoubleTap(z.side)] : [.slideEnded]
-            case .second(let z, _, _) where !z.corner: return [.slideEnded]
+                let need = enabled[z] == .tripleTap ? 3 : 2
+                if !z.isEdge && enabled[z] != .hold && n >= need { return [.fired(z)] }
+                if enabled[z] != .hold { tapped = (z, time, n) }
+            case .armed(_, _, let began):
+                if time - began < Self.tapLength { swallowClicksUntil = time + Self.gap }
+                return [.slideEnded]
             case .sliding: return [.slideEnded]
             default: break
             }
@@ -65,28 +78,26 @@ struct Recogniser {
             return wasActive ? [.slideEnded] : []
         }
         let t = touches[0]
-        if Self.zone(t) != nil { swallowClicksUntil = time + Self.gap }
+        if zone(t) != nil { swallowClicksUntil = time + Self.gap }
         switch state {
         case .idle:
             defer { tapped = nil }
-            guard let z = Self.zone(t) else { state = .ignore; break }
-            if let last = tapped, last.zone == z, time - last.at < Self.gap {
-                state = .second(z, t, time)
-                if !z.corner { return [.slideBegan(z.side)] }
-            } else {
-                state = .first(z, t, time)
-            }
-        case .first(_, let start, _):
+            guard let z = zone(t) else { state = .ignore; break }
+            var n = 1
+            if let last = tapped, last.zone == z, time - last.at < Self.gap { n = last.count + 1 }
+            if z.isEdge && n == 2 { state = .armed(z, t, time); return [.slideBegan(z)] }
+            state = .tapping(z, t, time, n)
+        case .tapping(let z, let start, let began, _):
             if t.id != start.id || hypot(t.x - start.x, t.y - start.y) > Self.stillness { state = .ignore }
-        case .second(let z, let start, _):
-            if t.id != start.id { state = .ignore; return z.corner ? [] : [.slideEnded] }
+            else if enabled[z] == .hold && time - began >= Self.holdTime { state = .ignore; return [.fired(z)] }
+        case .armed(let z, let start, _):
+            if t.id != start.id { state = .ignore; return [.slideEnded] }
             let dx = abs(t.x - start.x), dy = abs(t.y - start.y)
-            if z.corner { if hypot(dx, dy) > Self.stillness { state = .ignore } }
-            else if dx > 0.06 { state = .ignore; return [.slideEnded] }
-            else if dy > 0.015 { state = .sliding(z.side, t.id, t.y) }
-        case .sliding(let side, let id, let origin):
+            if dx > 0.06 { state = .ignore; return [.slideEnded] }
+            else if dy > 0.015 { state = .sliding(z, t.id, t.y) }
+        case .sliding(let z, let id, let origin):
             if t.id != id { state = .ignore; return [.slideEnded] }
-            return [.slide(side, t.y - origin)]
+            return [.slide(z, t.y - origin)]
         case .ignore: break
         }
         return []

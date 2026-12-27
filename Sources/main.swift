@@ -45,20 +45,11 @@ func setBrightness(_ v: Float) {
     _ = unsafeBitCast(p, to: F.self)(builtInDisplay(), v)
 }
 
-// MARK: desktop switching (Control + arrow)
-func switchDesktop(_ side: Side) {
-    let key: CGKeyCode = side == .left ? 123 : 124
-    let source = CGEventSource(stateID: .hidSystemState)
-    for down in [true, false] {
-        let e = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
-        e?.flags = [.maskControl, .maskSecondaryFn, .maskNumericPad]
-        e?.post(tap: .cghidEventTap)
-    }
-}
-
 // MARK: app
 final class App: NSObject, NSApplicationDelegate {
-    var recogniser = Recogniser()
+    var config = Config.load()
+    lazy var recogniser = Recogniser(config.enabled)
+    var settings: Settings?
     let hud = HUD()
     var item: NSStatusItem!
     var paused = false
@@ -76,19 +67,26 @@ final class App: NSObject, NSApplicationDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "rectangle.and.hand.point.up.left", accessibilityDescription: "Blorp Pad")
         let menu = NSMenu()
+        let prefs = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","); prefs.target = self; menu.addItem(prefs)
         for (title, action) in [("Pause gestures", #selector(togglePause(_:))), ("Quit Blorp Pad", #selector(quit))] {
             let i = NSMenuItem(title: title, action: action, keyEquivalent: ""); i.target = self; menu.addItem(i)
         }
         let login = NSMenuItem(title: "Start at login", action: #selector(toggleLogin(_:)), keyEquivalent: "")
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.insertItem(login, at: 1)
+        menu.insertItem(login, at: 2)
         item.menu = menu
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         installTap()
         log("trackpads: \(Multitouch.start())")
     }
 
+    @objc func openSettings() {
+        if settings == nil {
+            settings = Settings(config) { [unowned self] c in config = c; recogniser = Recogniser(c.enabled) }
+        }
+        settings?.show()
+    }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func toggleLogin(_ i: NSMenuItem) {
         do {
@@ -101,7 +99,7 @@ final class App: NSObject, NSApplicationDelegate {
         paused.toggle()
         i.title = paused ? "Resume gestures" : "Pause gestures"
         item.button?.appearsDisabled = paused
-        recogniser = Recogniser()
+        recogniser = Recogniser(config.enabled)
     }
 
     // drops the clicks that tap-to-click makes from our double taps, and holds the pointer still during a slide
@@ -127,7 +125,7 @@ final class App: NSObject, NSApplicationDelegate {
             return false
         }
         // never stay frozen if touch frames stop arriving
-        if recogniser.active && Date().timeIntervalSince(lastFrame) > 0.5 { recogniser = Recogniser() }
+        if recogniser.active && Date().timeIntervalSince(lastFrame) > 0.5 { recogniser = Recogniser(config.enabled) }
         switch type {
         case .leftMouseDown:
             if paused { return false }
@@ -153,27 +151,26 @@ final class App: NSObject, NSApplicationDelegate {
     func handle(_ events: [Event]) {
         for event in events {
             switch event {
-            case .slideBegan(let side):
+            case .slideBegan(let zone):
+                let bright = config[zone].kind == .brightness
                 anchor = CGEvent(source: nil)?.location
-                startLevel = (side == .left ? getBrightness() : getVolume()) ?? 0.5
+                startLevel = (bright ? getBrightness() : getVolume()) ?? 0.5
                 step = -1
-                hud.show(startLevel, brightness: side == .left)
-                log("slide \(side)")
-            case .slide(let side, let delta):
+                hud.show(startLevel, brightness: bright)
+                log("slide \(zone)")
+            case .slide(let zone, let delta):
+                let bright = config[zone].kind == .brightness
                 let level = min(1, max(0, startLevel + Float(delta) * 1.4))
-                if side == .left { setBrightness(level) } else { setVolume(level) }
-                hud.show(level, brightness: side == .left)
+                if bright { setBrightness(level) } else { setVolume(level) }
+                hud.show(level, brightness: bright)
                 let s = Int(level * 16)
                 if s != step { step = s; NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
             case .slideEnded:
                 break
-            case .topDoubleTap:
-                log("top centre")
-                // same as swiping up with three fingers; doing it again closes it
-                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Mission Control.app"), configuration: NSWorkspace.OpenConfiguration())
-            case .cornerDoubleTap(let side):
-                log("corner \(side)")
-                switchDesktop(side)
+            case .fired(let zone):
+                log("\(zone): \(config[zone].kind)")
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                runAction(config[zone])
             }
         }
     }
@@ -244,37 +241,71 @@ if let i = CommandLine.arguments.firstIndex(of: "--render") {
     exit(0)
 }
 
+if let i = CommandLine.arguments.firstIndex(of: "--render-settings") {
+    let app = NSApplication.shared
+    app.appearance = NSAppearance(named: .aqua)
+    var c = Config.standard
+    c[.bottomLeft] = Setting(kind: .playPause, trigger: .tripleTap)
+    c[.bottomRight] = Setting(kind: .openApp, trigger: .hold, app: "/System/Applications/Notes.app")
+    let s = Settings(c) { _ in }
+    s.pad.selected = .bottomRight; s.refresh()
+    let v = s.window.contentView!
+    let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+    v.cacheDisplay(in: v.bounds, to: rep)
+    try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1] + "/settings.png"))
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--selftest") {
     var failures = 0
+    var zones = Config.standard.enabled
     // each step is one frame, 0.05s apart; an empty frame means all fingers lifted
     func run(_ name: String, _ frames: [[Touch]], _ expect: (([Event]) -> Bool)) {
-        var r = Recogniser(), out: [Event] = []
+        var r = Recogniser(zones), out: [Event] = []
         for (i, f) in frames.enumerated() { out += r.update(f, at: Double(i) * 0.05) }
         let ok = expect(out); if !ok { failures += 1 }
         print(ok ? "ok  " : "FAIL", name)
     }
     func t(_ x: Double, _ y: Double, _ id: Int32 = 1) -> Touch { Touch(id: id, x: x, y: y) }
     let right = t(0.97, 0.3), left = t(0.02, 0.6, 2), corner = t(0.95, 0.93)
-    run("double tap right and slide", [[right], [], [right], [t(0.97, 0.36)], [t(0.97, 0.5)], []]) { $0.first == .slideBegan(.right) && $0.contains { if case .slide = $0 { return true }; return false } && $0.last == .slideEnded }
-    run("double tap left and slide", [[left], [], [left], [t(0.02, 0.5, 2)], [t(0.02, 0.3, 2)], []]) { $0.first == .slideBegan(.left) }
+    run("double tap right and slide", [[right], [], [right], [t(0.97, 0.36)], [t(0.97, 0.5)], []]) { $0.first == .slideBegan(.rightEdge) && $0.contains { if case .slide = $0 { return true }; return false } && $0.last == .slideEnded }
+    run("double tap left and slide", [[left], [], [left], [t(0.02, 0.5, 2)], [t(0.02, 0.3, 2)], []]) { $0.first == .slideBegan(.leftEdge) }
     run("single slide does nothing", [[right], [t(0.97, 0.6)], []]) { $0.isEmpty }
     run("single corner tap does nothing", [[corner], []]) { $0.isEmpty }
-    run("double tap top right", [[corner], [], [corner], []]) { $0 == [.cornerDoubleTap(.right)] }
-    run("double tap top left", [[t(0.05, 0.93)], [], [t(0.05, 0.93)], []]) { $0 == [.cornerDoubleTap(.left)] }
+    run("double tap top right", [[corner], [], [corner], []]) { $0 == [.fired(.topRight)] }
+    run("double tap top left", [[t(0.05, 0.93)], [], [t(0.05, 0.93)], []]) { $0 == [.fired(.topLeft)] }
     run("taps too far apart do nothing", [[corner]] + Array(repeating: [], count: 10) + [[corner], []]) { $0.isEmpty }
     run("two different corners do nothing", [[corner], [], [t(0.05, 0.93)], []]) { $0.isEmpty }
-    run("double tap top centre", [[t(0.5, 0.94)], [], [t(0.5, 0.94)], []]) { $0 == [.topDoubleTap] }
+    run("double tap top centre", [[t(0.5, 0.94)], [], [t(0.5, 0.94)], []]) { $0 == [.fired(.topCentre)] }
     run("single tap top centre does nothing", [[t(0.5, 0.94)], []]) { $0.isEmpty }
     run("middle double tap does nothing", [[t(0.5, 0.5)], [], [t(0.5, 0.5)], []]) { $0.isEmpty }
     run("two fingers are ignored", [[right, t(0.9, 0.3, 2)], [], [right, t(0.9, 0.3, 2)], []]) { $0.isEmpty }
+    let low = t(0.05, 0.08)
+    run("switched-off bottom corner does nothing on double tap", [[low], [], [low], [t(0.05, 0.08)], []]) { !$0.contains(.fired(.bottomLeft)) }
+    run("switched-off bottom corner still belongs to the edge", [[low], [], [low], [t(0.05, 0.2)], [t(0.05, 0.4)], []]) { $0.first == .slideBegan(.leftEdge) }
+    zones[.bottomLeft] = .tripleTap; zones[.bottomRight] = .hold
+    run("triple tap fires on the third", [[low], [], [low], [], [low], []]) { $0 == [.fired(.bottomLeft)] }
+    run("two taps are not a triple", [[low], [], [low], []]) { $0.isEmpty }
+    let held = t(0.95, 0.08)
+    run("touch and hold fires once", Array(repeating: [held], count: 30) + [[]]) { $0 == [.fired(.bottomRight)] }
+    run("a short touch is not a hold", [[held], [held], []]) { $0.isEmpty }
+    run("a moving finger is not a hold", [[held]] + Array(repeating: [t(0.85, 0.1)], count: 30) + [[]]) { $0.isEmpty }
+    run("double tap does not fire a hold zone", [[held], [], [held], []]) { $0.isEmpty }
+    var saved = Config.standard; saved[.bottomCentre] = Setting(kind: .keys)
+    let round = try? JSONDecoder().decode(Config.self, from: JSONEncoder().encode(saved))
+    let unset = saved.enabled[.bottomCentre] == nil
+    print(round == saved ? "ok  " : "FAIL", "settings survive saving"); if round != saved { failures += 1 }
+    print(unset ? "ok  " : "FAIL", "a shortcut with no keys stays switched off"); if !unset { failures += 1 }
+    zones = Config.standard.enabled
     func clicksDropped(_ name: String, _ frames: [[Touch]], at now: Double, _ expect: Bool) {
-        var r = Recogniser()
+        var r = Recogniser(zones)
         for (i, f) in frames.enumerated() { _ = r.update(f, at: Double(i) * 0.05) }
         let ok = (now < r.swallowClicksUntil) == expect; if !ok { failures += 1 }
         print(ok ? "ok  " : "FAIL", name)
     }
     clicksDropped("press held at right edge is dropped", [[right], [right]], at: 0.06, true)
     clicksDropped("tap click after leaving a corner is dropped", [[corner], []], at: 0.15, true)
+    clicksDropped("click in a switched-off spot works", [[t(0.5, 0.05)]], at: 0.01, false)
     clicksDropped("click in the middle works", [[t(0.5, 0.5)]], at: 0.01, false)
     clicksDropped("edge is forgotten after a moment", [[right], []], at: 1.0, false)
     print("volume", getVolume() as Any, "brightness", getBrightness() as Any)
